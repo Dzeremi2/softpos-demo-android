@@ -2,8 +2,6 @@ package io.github.dzeremi2.softpos.demo.payment
 
 import android.os.Handler
 import android.os.Looper
-import androidx.lifecycle.ViewModel
-import androidx.lifecycle.ViewModelProvider
 import io.github.dzeremi2.softpos.core.Amount
 import io.github.dzeremi2.softpos.core.Outcome
 import io.github.dzeremi2.softpos.core.SoftPosCore
@@ -29,17 +27,24 @@ data class ApprovedTransaction(
     val id: String,
     val operation: TransactionOperation,
     val amountMinor: Long?,
+    val recordedAt: String,
 )
 
-data class DemoUiState(
-    val amountText: String = "250,00",
-    val operation: TransactionOperation = TransactionOperation.Sale,
-    val referenceText: String = "",
+data class TransactionRequest(
+    val operation: TransactionOperation,
+    val amountMinor: Long? = null,
+    val referenceId: String? = null,
+)
+
+data class TerminalUiState(
     val authScenario: AuthScenario = AuthScenario.Approve,
     val pinRequired: Boolean = false,
     val currentState: TransactionState = TransactionState.Idle,
     val events: List<StateEvent> = emptyList(),
     val running: Boolean = false,
+    val activeOperation: TransactionOperation? = null,
+    val activeAmountMinor: Long? = null,
+    val activeReferenceId: String? = null,
     val activeTransactionId: String? = null,
     val pinError: String? = null,
     val message: String? = null,
@@ -50,13 +55,19 @@ data class DemoUiState(
         get() = running || currentState is TransactionState.ActiveTransaction
 }
 
-class DemoViewModel : ViewModel() {
+/**
+ * Application-wide terminal state shared by the activities.
+ *
+ * The SDK core is synchronous and single-threaded. Every core call runs on the
+ * single background executor and states are marshalled back to the main thread.
+ */
+class TerminalSession {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val executor: ExecutorService = Executors.newSingleThreadExecutor()
     private val timeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss.SSS")
 
-    private val _uiState = MutableStateFlow(DemoUiState())
-    val uiState: StateFlow<DemoUiState> = _uiState.asStateFlow()
+    private val _uiState = MutableStateFlow(TerminalUiState())
+    val uiState: StateFlow<TerminalUiState> = _uiState.asStateFlow()
 
     val nfcAdapter = AndroidNfcAdapter(pinRequired = { _uiState.value.pinRequired })
 
@@ -67,35 +78,11 @@ class DemoViewModel : ViewModel() {
         listener = StateListener { state -> onCoreState(state) }
     }
 
-    fun onAmountChange(value: String) {
-        if (_uiState.value.locked) return
-        _uiState.value = _uiState.value.copy(amountText = value)
-    }
-
-    fun onReferenceChange(value: String) {
-        if (_uiState.value.locked) return
-        _uiState.value = _uiState.value.copy(referenceText = value)
-    }
-
-    fun onOperationSelected(operation: TransactionOperation) {
-        val state = _uiState.value
-        if (state.locked) return
-        val preferredReference = operation.preferredReferenceOperation
-            ?.let { preferred -> state.approvedHistory.firstOrNull { it.operation == preferred }?.id }
-            ?: state.approvedHistory.firstOrNull()?.id
-        val reference = when {
-            !operation.needsReference -> state.referenceText
-            preferredReference != null -> preferredReference
-            else -> ""
-        }
-        _uiState.value = state.copy(operation = operation, referenceText = reference)
-    }
-
-    fun onAuthScenarioSelected(scenario: AuthScenario) {
+    fun setAuthScenario(scenario: AuthScenario) {
         _uiState.value = _uiState.value.copy(authScenario = scenario)
     }
 
-    fun onPinRequiredChange(required: Boolean) {
+    fun setPinRequired(required: Boolean) {
         _uiState.value = _uiState.value.copy(pinRequired = required)
     }
 
@@ -105,47 +92,37 @@ class DemoViewModel : ViewModel() {
         }
     }
 
+    fun clearPinError() {
+        if (_uiState.value.pinError != null) {
+            _uiState.value = _uiState.value.copy(pinError = null)
+        }
+    }
+
     fun clearMessage() {
         if (_uiState.value.message != null) {
             _uiState.value = _uiState.value.copy(message = null)
         }
     }
 
-    fun startTransaction() {
+    fun preferredReference(operation: TransactionOperation): String? {
+        if (!operation.needsReference) return null
+        val history = _uiState.value.approvedHistory
+        return operation.preferredReferenceOperation
+            ?.let { preferred -> history.firstOrNull { it.operation == preferred }?.id }
+            ?: history.firstOrNull()?.id
+    }
+
+    fun start(request: TransactionRequest) {
         val state = _uiState.value
         if (state.locked) return
-
-        val operation = state.operation
-        val amount: Amount? = if (operation.needsAmount) {
-            val parsed = AmountParser.parse(state.amountText)
-            if (parsed == null) {
-                _uiState.value = state.copy(
-                    message = "Enter a valid positive amount, for example 250,00.",
-                )
-                return
-            }
-            parsed
-        } else {
-            null
-        }
-
-        val reference: TransactionId? = if (operation.needsReference) {
-            val raw = state.referenceText.trim()
-            if (raw.isBlank()) {
-                _uiState.value = state.copy(
-                    message = "Enter the reference transaction ID.",
-                )
-                return
-            }
-            TransactionId(raw)
-        } else {
-            null
-        }
 
         _uiState.value = state.copy(
             running = true,
             currentState = TransactionState.Idle,
             events = emptyList(),
+            activeOperation = request.operation,
+            activeAmountMinor = request.amountMinor,
+            activeReferenceId = request.referenceId,
             activeTransactionId = null,
             pinError = null,
             message = null,
@@ -153,12 +130,14 @@ class DemoViewModel : ViewModel() {
 
         executor.execute {
             try {
-                val outcome = when (operation) {
-                    TransactionOperation.Sale -> core.startSale(amount!!)
-                    TransactionOperation.PreAuth -> core.startPreAuth(amount!!)
-                    TransactionOperation.Capture -> core.capture(reference!!, amount!!)
-                    TransactionOperation.Refund -> core.refund(reference!!, amount!!)
-                    TransactionOperation.Reverse -> core.reverse(reference!!)
+                val amount = request.amountMinor?.let(::Amount)
+                val reference = request.referenceId?.let(::TransactionId)
+                val outcome = when (request.operation) {
+                    TransactionOperation.Sale -> core.startSale(requireNotNull(amount))
+                    TransactionOperation.PreAuth -> core.startPreAuth(requireNotNull(amount))
+                    TransactionOperation.Capture -> core.capture(requireNotNull(reference), requireNotNull(amount))
+                    TransactionOperation.Refund -> core.refund(requireNotNull(reference), requireNotNull(amount))
+                    TransactionOperation.Reverse -> core.reverse(requireNotNull(reference))
                 }
                 val stateAfter = core.state
                 val newId = (outcome as? Outcome.Success)?.value?.value
@@ -170,7 +149,7 @@ class DemoViewModel : ViewModel() {
                         activeTransactionId = newId ?: current.activeTransactionId,
                     )
                     if (stateAfter is TransactionState.Approved && newId != null) {
-                        recordApproved(newId, operation, amount?.minorUnits)
+                        recordApproved(newId, request.operation, request.amountMinor)
                     }
                 }
             } catch (e: IllegalArgumentException) {
@@ -199,11 +178,15 @@ class DemoViewModel : ViewModel() {
                 val error = (outcome as? Outcome.Failure)?.error
                 mainHandler.post {
                     val current = _uiState.value
-                    if (error is PinFailed && stateAfter is TransactionState.AwaitingPin) {
+                    if (stateAfter is TransactionState.AwaitingPin) {
                         _uiState.value = current.copy(
                             running = false,
                             currentState = stateAfter,
-                            pinError = "Wrong PIN. Enter 1234 to continue.",
+                            pinError = when (error) {
+                                is PinFailed -> "Wrong PIN. Enter 1234 to continue."
+                                null -> null
+                                else -> "PIN could not be verified (${error.code.name})."
+                            },
                         )
                         return@post
                     }
@@ -214,13 +197,9 @@ class DemoViewModel : ViewModel() {
                     )
                     if (outcome is Outcome.Success && stateAfter is TransactionState.Approved) {
                         val id = current.activeTransactionId
-                        if (id != null) {
-                            val amountMinor = if (current.operation.needsAmount) {
-                                AmountParser.parse(current.amountText)?.minorUnits
-                            } else {
-                                null
-                            }
-                            recordApproved(id, current.operation, amountMinor)
+                        val operation = current.activeOperation
+                        if (id != null && operation != null) {
+                            recordApproved(id, operation, current.activeAmountMinor)
                         }
                     }
                 }
@@ -255,7 +234,9 @@ class DemoViewModel : ViewModel() {
     }
 
     fun simulateTag() {
-        nfcAdapter.simulateTag()
+        if (_uiState.value.currentState is TransactionState.AwaitingCard) {
+            nfcAdapter.simulateTag()
+        }
     }
 
     private fun onCoreState(state: TransactionState) {
@@ -270,32 +251,22 @@ class DemoViewModel : ViewModel() {
     }
 
     private fun recordApproved(id: String, operation: TransactionOperation, amountMinor: Long?) {
-        val entry = ApprovedTransaction(id = id, operation = operation, amountMinor = amountMinor)
+        val entry = ApprovedTransaction(
+            id = id,
+            operation = operation,
+            amountMinor = amountMinor,
+            recordedAt = LocalTime.now().format(timeFormatter),
+        )
         val current = _uiState.value
         _uiState.value = current.copy(
             activeTransactionId = id,
-            approvedHistory = (listOf(entry) + current.approvedHistory.filterNot { it.id == id }).take(8),
+            approvedHistory = (listOf(entry) + current.approvedHistory.filterNot { it.id == id }).take(24),
         )
     }
 
     private fun postError(message: String) {
         mainHandler.post {
             _uiState.value = _uiState.value.copy(running = false, message = message)
-        }
-    }
-
-    override fun onCleared() {
-        core.listener = null
-        nfcAdapter.cancelPendingRead()
-        executor.shutdownNow()
-        mainHandler.removeCallbacksAndMessages(null)
-        super.onCleared()
-    }
-
-    companion object {
-        val Factory: ViewModelProvider.Factory = object : ViewModelProvider.Factory {
-            @Suppress("UNCHECKED_CAST")
-            override fun <T : ViewModel> create(modelClass: Class<T>): T = DemoViewModel() as T
         }
     }
 }

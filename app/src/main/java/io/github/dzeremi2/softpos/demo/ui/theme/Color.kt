@@ -6,6 +6,8 @@ val BrandTeal = Color(0xFF0F766E)
 val BrandTealLight = Color(0xFF5EEAD4)
 val BrandNavy = Color(0xFF0B3550)
 val BrandAmber = Color(0xFFD97706)
+val TerminalSuccess = Color(0xFF4ADE80)
+val TerminalWarning = Color(0xFFFBBF24)
 
 val LightPrimary = Color(0xFF0F766E)
 val LightOnPrimary = Color(0xFFFFFFFF)
